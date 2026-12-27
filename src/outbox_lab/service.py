@@ -5,11 +5,11 @@ import json
 import sqlite3
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .db import connect, initialize
+from .db import connection, initialize
 
 
 class InputError(ValueError):
@@ -21,7 +21,7 @@ class IdempotencyConflict(ValueError):
 
 
 def utc(epoch: float) -> str:
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(epoch, tz=UTC).isoformat()
 
 
 class OutboxService:
@@ -33,13 +33,16 @@ class OutboxService:
         self.lease_seconds = lease_seconds
         initialize(path)
 
+    def close(self) -> None:
+        """No-op: this version opens and closes a connection per operation."""
+
     def create_order(self, amount_cents: int, idempotency_key: str, *, now: float | None = None) -> dict[str, Any]:
         if type(amount_cents) is not int or not 1 <= amount_cents <= 1_000_000_000:
             raise InputError("amount_cents must be an integer between 1 and 1000000000")
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128 or not idempotency_key.strip():
             raise InputError("Idempotency-Key must be 1–128 nonblank characters")
         now = time.time() if now is None else now
-        with connect(self.path) as conn:
+        with connection(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 old = conn.execute("SELECT id,amount_cents FROM orders WHERE idempotency_key=?", (idempotency_key,)).fetchone()
@@ -66,17 +69,21 @@ class OutboxService:
 
     def claim(self, *, now: float | None = None) -> dict[str, Any] | None:
         now = time.time() if now is None else now
-        with connect(self.path) as conn:
+        with connection(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute("SELECT * FROM outbox WHERE status IN ('queued','retry') AND next_attempt_at<=? ORDER BY created_at,id LIMIT 1", (now,)).fetchone()
+                row = conn.execute(
+                    "SELECT * FROM outbox WHERE status IN ('queued','retry') AND next_attempt_at<=? ORDER BY created_at,id LIMIT 1", (now,)
+                ).fetchone()
                 if row is None:
                     conn.execute("COMMIT")
                     return None
-                conn.execute("UPDATE outbox SET status='processing',attempts=attempts+1,lease_until=? WHERE id=?", (now+self.lease_seconds, row["id"]))
+                token = uuid.uuid4().hex
+                conn.execute("UPDATE outbox SET status='processing',attempts=attempts+1,lease_until=?,lease_token=? WHERE id=?",
+                             (now+self.lease_seconds, token, row["id"]))
                 self._audit(conn, row["id"], "claimed", f"attempt {row['attempts']+1}", now)
                 conn.execute("COMMIT")
-                return {**dict(row), "attempts": row["attempts"]+1}
+                return {**dict(row), "attempts": row["attempts"]+1, "lease_token": token}
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -84,28 +91,46 @@ class OutboxService:
     def _deliver(self, row: dict[str, Any], now: float) -> bool:
         # A second, separately committed transaction models a downstream inbox.
         # This is NOT a real remote service and does not imply end-to-end exactly-once delivery.
-        with connect(self.path) as conn:
+        with connection(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute("INSERT OR IGNORE INTO deliveries(event_id,order_id,payload,delivered_at) VALUES (?,?,?,?)",
-                               (row["id"], row["order_id"], row["payload"], now))
-            conn.execute("COMMIT")
+            try:
+                cur = conn.execute("INSERT OR IGNORE INTO deliveries(event_id,order_id,payload,delivered_at) VALUES (?,?,?,?)",
+                                   (row["id"], row["order_id"], row["payload"], now))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
             return cur.rowcount == 1
 
     def _finish(self, row: dict[str, Any], *, now: float, error: str | None = None, new_delivery: bool = False) -> dict[str, Any]:
-        with connect(self.path) as conn:
+        """Acknowledge or fail a claimed event.
+
+        Every update is fenced on the claim's lease token: if this worker's lease expired and the
+        event was released or re-claimed, the late result is recorded in the audit log and ignored
+        instead of overwriting the state owned by the newer claim.
+        """
+        fence = "id=? AND status='processing' AND lease_token=?"
+        with connection(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if error is None:
-                conn.execute("UPDATE outbox SET status='delivered',delivered_at=?,lease_until=NULL,last_error=NULL WHERE id=?", (now, row["id"]))
-                action, detail = "delivered", "new downstream effect" if new_delivery else "duplicate suppressed by inbox"
-            else:
-                dead = row["attempts"] >= self.max_attempts
-                status = "dead" if dead else "retry"
-                delay = min(2 ** (row["attempts"]-1), 60)
-                conn.execute("UPDATE outbox SET status=?,next_attempt_at=?,lease_until=NULL,last_error=? WHERE id=?",
-                             (status, now+delay, error[:500], row["id"]))
-                action, detail = status, error
-            self._audit(conn, row["id"], action, detail, now)
-            conn.execute("COMMIT")
+            try:
+                if error is None:
+                    cur = conn.execute(f"UPDATE outbox SET status='delivered',delivered_at=?,lease_until=NULL,lease_token=NULL,last_error=NULL WHERE {fence}",
+                                       (now, row["id"], row["lease_token"]))
+                    action, detail = "delivered", "new downstream effect" if new_delivery else "duplicate suppressed by inbox"
+                else:
+                    dead = row["attempts"] >= self.max_attempts
+                    status = "dead" if dead else "retry"
+                    delay = min(2 ** (row["attempts"]-1), 60)
+                    cur = conn.execute(f"UPDATE outbox SET status=?,next_attempt_at=?,lease_until=NULL,lease_token=NULL,last_error=? WHERE {fence}",
+                                       (status, now+delay, error[:500], row["id"], row["lease_token"]))
+                    action, detail = status, error
+                if cur.rowcount == 0:
+                    action, detail = "stale_ack_ignored", f"lease lost before {action!r} was recorded (attempt {row['attempts']})"
+                self._audit(conn, row["id"], action, detail, now)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
             return {"event_id": row["id"], "outcome": action, "attempt": row["attempts"], "new_delivery": new_delivery}
 
     def process_one(self, *, failure: str = "none", now: float | None = None) -> dict[str, Any] | None:
@@ -129,32 +154,41 @@ class OutboxService:
 
     def recover_stale(self, *, now: float | None = None) -> int:
         now = time.time() if now is None else now
-        with connect(self.path) as conn:
+        with connection(self.path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute("SELECT id,attempts FROM outbox WHERE status='processing' AND lease_until<=?", (now,)).fetchall()
-            for row in rows:
-                dead = row["attempts"] >= self.max_attempts
-                conn.execute("UPDATE outbox SET status=?,next_attempt_at=?,lease_until=NULL,last_error=? WHERE id=?",
-                             ("dead" if dead else "retry", now, "worker lease expired", row["id"]))
-                self._audit(conn, row["id"], "dead" if dead else "recovered", "expired worker lease", now)
-            conn.execute("COMMIT")
+            try:
+                rows = conn.execute("SELECT id,attempts FROM outbox WHERE status='processing' AND lease_until<=?", (now,)).fetchall()
+                for row in rows:
+                    dead = row["attempts"] >= self.max_attempts
+                    conn.execute("UPDATE outbox SET status=?,next_attempt_at=?,lease_until=NULL,lease_token=NULL,last_error=? WHERE id=?",
+                                 ("dead" if dead else "retry", now, "worker lease expired", row["id"]))
+                    self._audit(conn, row["id"], "dead" if dead else "recovered", "expired worker lease", now)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
             return len(rows)
 
     def get_order(self, order_id: str) -> dict[str, Any] | None:
-        with connect(self.path) as conn:
-            row = conn.execute("SELECT o.id,o.amount_cents,o.created_at,e.id event_id,e.status,e.attempts,e.last_error FROM orders o JOIN outbox e ON e.order_id=o.id WHERE o.id=?", (order_id,)).fetchone()
+        with connection(self.path) as conn:
+            row = conn.execute(
+                "SELECT o.id,o.amount_cents,o.created_at,e.id event_id,e.status,e.attempts,e.last_error"
+                " FROM orders o JOIN outbox e ON e.order_id=o.id WHERE o.id=?",
+                (order_id,),
+            ).fetchone()
             return {**dict(row), "created_at": utc(row["created_at"])} if row else None
 
     def list_events(self) -> list[dict[str, Any]]:
-        with connect(self.path) as conn:
-            return [dict(r) for r in conn.execute("SELECT id,order_id,status,attempts,last_error,next_attempt_at,lease_until FROM outbox ORDER BY created_at,id")]
+        with connection(self.path) as conn:
+            rows = conn.execute("SELECT id,order_id,status,attempts,last_error,next_attempt_at,lease_until FROM outbox ORDER BY created_at,id")
+            return [dict(r) for r in rows]
 
     def audit(self, event_id: str) -> list[dict[str, Any]]:
-        with connect(self.path) as conn:
+        with connection(self.path) as conn:
             return [{**dict(r), "at": utc(r["at"])} for r in conn.execute("SELECT action,detail,at FROM audit WHERE event_id=? ORDER BY id", (event_id,))]
 
     def stats(self) -> dict[str, Any]:
-        with connect(self.path) as conn:
+        with connection(self.path) as conn:
             statuses = {r["status"]: r["n"] for r in conn.execute("SELECT status,COUNT(*) n FROM outbox GROUP BY status")}
             return {
                 "orders": conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0],

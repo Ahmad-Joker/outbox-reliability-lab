@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = """
@@ -20,6 +22,7 @@ CREATE TABLE IF NOT EXISTS outbox (
   attempts INTEGER NOT NULL DEFAULT 0,
   next_attempt_at REAL NOT NULL,
   lease_until REAL,
+  lease_token TEXT,
   last_error TEXT,
   created_at REAL NOT NULL,
   delivered_at REAL
@@ -54,6 +57,27 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+SCHEMA_VERSION = 2
+
+
+@contextmanager
+def connection(path: str | Path) -> Iterator[sqlite3.Connection]:
+    """Open a connection and always close it (sqlite3's own context manager does not)."""
+    conn = connect(path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def initialize(path: str | Path) -> None:
-    with connect(path) as conn:
+    """Create the schema and apply forward-only migrations tracked in PRAGMA user_version."""
+    with connection(path) as conn:
         conn.executescript(SCHEMA)
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 2:
+            # v1 databases (PR #1 MVP) have no fencing token on the outbox lease.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(outbox)")}
+            if "lease_token" not in columns:
+                conn.execute("ALTER TABLE outbox ADD COLUMN lease_token TEXT")
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")

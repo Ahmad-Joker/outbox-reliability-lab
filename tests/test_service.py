@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from outbox_lab.db import connect
+from outbox_lab.db import connect, connection
 from outbox_lab.service import IdempotencyConflict, InputError, OutboxService
 
 
@@ -95,3 +95,53 @@ def test_crashed_max_attempts_becomes_dead(service):
     assert s.recover_stale(now=130) == 1
     assert s.list_events()[0]["status"] == "dead"
     assert s.stats()["deliveries"] == 1
+
+
+def test_stale_worker_failure_cannot_release_newer_claim(service):
+    """Regression: a worker whose lease expired must not overwrite the newer owner's state.
+
+    Before lease-token fencing, worker A's late failure moved the event from B's
+    'processing' back to 'retry', so a third worker could claim it while B still held it.
+    """
+    created = service.create_order(100, "zombie-fail", now=100)
+    worker_a = service.claim(now=100)
+    assert service.recover_stale(now=131) == 1
+    worker_b = service.claim(now=131)
+    assert worker_b is not None and worker_b["lease_token"] != worker_a["lease_token"]
+
+    late = service._finish(worker_a, now=132, error="worker A timed out")
+    assert late["outcome"] == "stale_ack_ignored"
+    assert service.list_events()[0]["status"] == "processing"
+    assert service.claim(now=160) is None  # B's lease runs until 161
+    assert service._finish(worker_b, now=140)["outcome"] == "delivered"
+    assert "stale_ack_ignored" in [x["action"] for x in service.audit(created["event_id"])]
+
+
+def test_stale_worker_success_does_not_ack_newer_claim(service):
+    service.create_order(100, "zombie-ok", now=100)
+    worker_a = service.claim(now=100)
+    service.recover_stale(now=131)
+    worker_b = service.claim(now=131)
+    assert service._finish(worker_a, now=132, new_delivery=True)["outcome"] == "stale_ack_ignored"
+    assert service.list_events()[0]["status"] == "processing"
+    assert service._finish(worker_b, now=133)["outcome"] == "delivered"
+
+
+def test_v1_database_is_migrated_in_place(tmp_path):
+    """Databases created by the original MVP schema gain the lease_token column on startup."""
+    path = tmp_path / "v1.sqlite"
+    raw = sqlite3.connect(path)
+    raw.executescript(
+        "CREATE TABLE orders (id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,"
+        " amount_cents INTEGER NOT NULL CHECK (amount_cents > 0), created_at REAL NOT NULL);"
+        "CREATE TABLE outbox (id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id),"
+        " event_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,"
+        " next_attempt_at REAL NOT NULL, lease_until REAL, last_error TEXT, created_at REAL NOT NULL, delivered_at REAL);"
+    )
+    raw.close()
+    svc = OutboxService(path)
+    with connection(path) as conn:
+        assert "lease_token" in {r["name"] for r in conn.execute("PRAGMA table_info(outbox)")}
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    svc.create_order(100, "after-migration", now=100)
+    assert svc.process_one(now=100)["outcome"] == "delivered"
