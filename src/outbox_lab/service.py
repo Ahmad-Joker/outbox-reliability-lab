@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .db import connection, initialize
+from .db import connect, initialize
 
 
 class InputError(ValueError):
@@ -32,9 +35,40 @@ class OutboxService:
         self.max_attempts = max_attempts
         self.lease_seconds = lease_seconds
         initialize(path)
+        # One reused connection per thread. Opening a SQLite connection per operation cost
+        # ~13 ms on the benchmark machine versus ~1.5 ms per committed write on a reused one
+        # (see docs/BENCHMARKS.md). sqlite3 connections must not be shared across threads
+        # mid-transaction, so each worker thread gets its own.
+        self._local = threading.local()
+        self._all: list[sqlite3.Connection] = []
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = connect(self.path)
+            self._local.conn = conn
+            with self._lock:
+                self._all.append(conn)
+        try:
+            yield conn
+        except sqlite3.DatabaseError:
+            # Drop a connection that hit a storage error so the next call reconnects cleanly.
+            self._local.conn = None
+            with self._lock:
+                if conn in self._all:
+                    self._all.remove(conn)
+            conn.close()
+            raise
 
     def close(self) -> None:
-        """No-op: this version opens and closes a connection per operation."""
+        """Close every connection this service opened (all threads)."""
+        with self._lock:
+            for conn in self._all:
+                conn.close()
+            self._all.clear()
+        self._local = threading.local()
 
     def create_order(self, amount_cents: int, idempotency_key: str, *, now: float | None = None) -> dict[str, Any]:
         if type(amount_cents) is not int or not 1 <= amount_cents <= 1_000_000_000:
@@ -42,7 +76,7 @@ class OutboxService:
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128 or not idempotency_key.strip():
             raise InputError("Idempotency-Key must be 1–128 nonblank characters")
         now = time.time() if now is None else now
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 old = conn.execute("SELECT id,amount_cents FROM orders WHERE idempotency_key=?", (idempotency_key,)).fetchone()
@@ -69,7 +103,7 @@ class OutboxService:
 
     def claim(self, *, now: float | None = None) -> dict[str, Any] | None:
         now = time.time() if now is None else now
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute(
@@ -91,7 +125,7 @@ class OutboxService:
     def _deliver(self, row: dict[str, Any], now: float) -> bool:
         # A second, separately committed transaction models a downstream inbox.
         # This is NOT a real remote service and does not imply end-to-end exactly-once delivery.
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = conn.execute("INSERT OR IGNORE INTO deliveries(event_id,order_id,payload,delivered_at) VALUES (?,?,?,?)",
@@ -110,7 +144,7 @@ class OutboxService:
         instead of overwriting the state owned by the newer claim.
         """
         fence = "id=? AND status='processing' AND lease_token=?"
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 if error is None:
@@ -154,7 +188,7 @@ class OutboxService:
 
     def recover_stale(self, *, now: float | None = None) -> int:
         now = time.time() if now is None else now
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 rows = conn.execute("SELECT id,attempts FROM outbox WHERE status='processing' AND lease_until<=?", (now,)).fetchall()
@@ -170,7 +204,7 @@ class OutboxService:
             return len(rows)
 
     def get_order(self, order_id: str) -> dict[str, Any] | None:
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             row = conn.execute(
                 "SELECT o.id,o.amount_cents,o.created_at,e.id event_id,e.status,e.attempts,e.last_error"
                 " FROM orders o JOIN outbox e ON e.order_id=o.id WHERE o.id=?",
@@ -179,16 +213,16 @@ class OutboxService:
             return {**dict(row), "created_at": utc(row["created_at"])} if row else None
 
     def list_events(self) -> list[dict[str, Any]]:
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             rows = conn.execute("SELECT id,order_id,status,attempts,last_error,next_attempt_at,lease_until FROM outbox ORDER BY created_at,id")
             return [dict(r) for r in rows]
 
     def audit(self, event_id: str) -> list[dict[str, Any]]:
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             return [{**dict(r), "at": utc(r["at"])} for r in conn.execute("SELECT action,detail,at FROM audit WHERE event_id=? ORDER BY id", (event_id,))]
 
     def stats(self) -> dict[str, Any]:
-        with connection(self.path) as conn:
+        with self._conn() as conn:
             statuses = {r["status"]: r["n"] for r in conn.execute("SELECT status,COUNT(*) n FROM outbox GROUP BY status")}
             return {
                 "orders": conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0],

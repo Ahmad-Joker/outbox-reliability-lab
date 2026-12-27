@@ -1,0 +1,20 @@
+{
+  "events": 1000,
+  "workers": 4,
+  "process_one_calls_with_work": 1000,
+  "outcomes": {
+    "delivered": 1000
+  },
+  "downstream_effects": 1000,
+  "all_events_delivered_once": true,
+  "lock_timeouts_retried": 0,
+  "enqueue_orders_per_s": 82.4,
+  "drain_events_per_s": 51.2,
+  "process_one_ms": {
+    "p50": 18.93,
+    "p95": 147.2,
+    "p99": 1855.92
+  },
+  "python": "3.12.16",
+  "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.41"
+}
