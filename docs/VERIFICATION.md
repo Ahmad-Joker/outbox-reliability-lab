@@ -32,3 +32,23 @@ The inbox and outbox share one local SQLite file but commit separately. This exe
 - Initial upload failed with GitHub 403 because the connector was authorized but not installed on the account. Publication succeeded after installation and access were confirmed.
 - GitHub Actions Python CI passed for source commit `2f616a118aa1f591ea7595e17318a10c9f748022`: [run 41293433864](https://github.com/Ahmad-Joker/outbox-reliability-lab/actions/runs/41293433864). Subsequent documentation commits have their own check status on the PR.
 - The explanatory PDF records the original build and verification; this file is the current publication record.
+
+## Review and hardening — 2026-12-27
+
+Environment: Windows 11, Python 3.13.0 (venv), FastAPI 0.169, Starlette 1.11, pytest 9.2;
+Docker 29.9.2 / Compose v5.6.1 (Docker Desktop, WSL2 backend).
+
+- PR #1 as published: **16 passed** locally.
+- Review found a lease-fencing bug; reproduced with a standalone test before fixing
+  (a third worker could claim an event while a second still owned it).
+- After the fix and hardening: `python -m pytest`: **21 passed**; `ruff check .`: clean;
+  `pip-audit --skip-editable`: no project dependency vulnerabilities (only the venv's own pip).
+- `bash scripts/compose_smoke.sh`: **PASS**. Docker execution is now verified, superseding
+  the "Docker execution remains unverified" note above.
+- Manual crash walkthrough with a real 30 s lease wait: recovered 0 before expiry, 1 after,
+  redelivery suppressed, 1 delivery (see FAULT_INJECTION.md).
+- Benchmarks before/after the connection fix: see BENCHMARKS.md.
+- Removed from the published tree (still in git history at commit `2f616a1`): the
+  pre-implementation prompt (`MASTER_PROMPT.md`), job-research notes (`docs/RESEARCH.md`) and
+  the build checkpoint (`docs/PROJECT_CHECKPOINT.md`). They documented the build process,
+  not the system.

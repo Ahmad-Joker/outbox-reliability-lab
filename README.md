@@ -1,103 +1,173 @@
 # Outbox Reliability Lab
 
-**A local, fault-injectable transactional-outbox and idempotent-consumer teaching project.** Built to demonstrate backend reliability skills in real internship descriptions, not to process real money.
+[![Python CI](https://github.com/Ahmad-Joker/outbox-reliability-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Ahmad-Joker/outbox-reliability-lab/actions/workflows/ci.yml)
 
-## What it does
+**Problem.** A service that saves a record and then notifies another system can lose the
+notification if it crashes between the two steps, and it can send the notification twice
+if it crashes after sending but before recording that it did. **Solution.** This lab
+implements the *transactional outbox* and *idempotent consumer* patterns in about 400 lines
+of Python and SQLite, then lets you break it on purpose: inject delivery failures,
+kill a worker mid-delivery, let leases expire. The test suite checks that every event is
+either delivered with exactly one downstream effect or parked in a dead-letter state with
+its error recorded.
 
-A client creates a simulated order. The API writes the order **and** an outbox event in one SQLite transaction. A separate worker polls due events and delivers each to a simulated downstream inbox. It retries temporary failures with exponential backoff, dead-letters repeated failures, and recovers a crashed worker after its lease expires. The downstream inbox uses a unique event ID to prevent duplicate side effects on redelivery.
+> **Scope.** Local, educational and fully simulated. There are no real payments, external
+> services or message brokers. The "downstream system" is a table in the same SQLite file.
+> See [delivery guarantees](#delivery-guarantees) for what that does and does not prove.
 
-```
-POST /orders  ->  SQLite [orders + outbox]  ->  worker claim/lease
-                                                      |
-                                                inject failure
-                                                      |
-                                  simulated inbox [UNIQUE event_id]
-                                                      |
-                                       ack / retry / dead letter
-                                                      |
-                                        GET /dashboard + audit
-```
+![Dashboard showing delivered, retrying, dead-lettered and queued events](docs/images/dashboard.png)
 
-This is **at-least-once processing with an idempotent simulated recipient**, not a claim of exactly-once external delivery. SQLite represents both local and simulated downstream state in the same database file. A production system would use separate services, a real broker, authentication, secrets management and operational controls.
+## Quick start (about 2 minutes, no accounts or API keys)
 
-## Install and run
-
-Requires Python 3.11+ and pip. No API key, cloud account or paid service.
+Requires Python 3.11+.
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate  # Windows PowerShell: .venv\Scripts\Activate.ps1
-python -m pip install -e '.[dev]'
-outbox-lab --db demo.sqlite init
-outbox-lab --db demo.sqlite demo
-outbox-lab --db demo.sqlite stats
-python -m pytest -q
+source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+python -m pytest -q                # 21 tests
+outbox-lab --db demo.sqlite demo   # deterministic failure -> retry -> crash -> recovery run
 ```
 
-To use the API, open a separate terminal:
+The `demo` command prints a JSON record of each step. Expected end state:
+`{"orders": 2, "deliveries": 2, "events": {"delivered": 2}, "audit_records": 10}`. Two
+orders, two downstream effects, even though one event was retried and the other was
+re-delivered after a simulated crash.
+
+**With Docker** (API + separate worker container sharing one volume):
 
 ```bash
-OUTBOX_DB=demo.sqlite uvicorn outbox_lab.api:app --reload
-# Windows PowerShell: $env:OUTBOX_DB="demo.sqlite"; uvicorn outbox_lab.api:app --reload
-curl -X POST http://127.0.0.1:8000/orders -H 'Content-Type: application/json' -H 'Idempotency-Key: sample-001' -d '{"amount_cents":1250}'
-outbox-lab --db demo.sqlite worker
+bash scripts/compose_smoke.sh      # builds, creates an order over HTTP, waits for the worker, tears down
+# or interactively:
+docker compose up --build          # http://127.0.0.1:8000/dashboard and /docs
 ```
 
-Open `http://127.0.0.1:8000/dashboard` and `http://127.0.0.1:8000/docs`.
+## Fault-injection walkthrough
 
-**API endpoints:** `POST /orders`, `GET /orders/{id}`, `GET /events`, `GET /events/{id}/audit`, `GET /stats`, `GET /health`, `GET /dashboard`. The API does not expose worker control, so failures are injected locally through CLI.
+Every failure mode the project claims to handle can be reproduced from the CLI. Full
+walkthrough with real output: [docs/FAULT_INJECTION.md](docs/FAULT_INJECTION.md).
 
-### Reproduce failures
+| Scenario | How to trigger it | What should happen | Proved by |
+|---|---|---|---|
+| Delivery fails | `worker --failure before` | `retry` with backoff 1 s, 2 s, 4 s … (cap 60 s), then delivered | `test_retry_backoff_and_success` |
+| Delivery keeps failing | 3 × `worker --failure before` | `dead` (dead-letter), no downstream effect | `test_dead_letter_after_bounded_retries` |
+| Worker dies after the side effect, before the ack | `worker --failure after`, or a real `os._exit` in a child process | lease expires → `recover` → redelivery is **suppressed** by the inbox | `test_crash_after_delivery_…`, `test_killed_worker_process_…` |
+| A slow worker reports after its lease expired | (test only) | late result is ignored and audited as `stale_ack_ignored` | `test_stale_worker_*` |
+| Six workers race for one event | (test only) | exactly one claims it | `test_concurrent_workers_claim_one_event` |
+| Outbox insert fails | SQL trigger in test | order rolls back too; no orphaned order | `test_atomic_rollback_when_outbox_insert_fails` |
+| Client retries `POST /orders` | same `Idempotency-Key` | same order returned; different amount → `409` | `test_order_idempotency_and_conflict`, `test_http_primary_flow` |
 
-```bash
-outbox-lab --db retry.sqlite submit --amount 1200 --key failure-case
-outbox-lab --db retry.sqlite worker --failure before   # becomes retry
-# Wait one second for backoff, then:
-outbox-lab --db retry.sqlite worker                  # becomes delivered
+## Architecture
 
-outbox-lab --db crash.sqlite submit --amount 2200 --key crash-case
-outbox-lab --db crash.sqlite worker --failure after   # side effect committed; no ack
-# Wait 30 seconds for lease expiry, then:
-outbox-lab --db crash.sqlite recover
-outbox-lab --db crash.sqlite worker                  # duplicate suppressed
-outbox-lab --db crash.sqlite stats
+```mermaid
+flowchart LR
+  C[Client] -- "POST /orders<br/>Idempotency-Key" --> API[FastAPI]
+  API -- "one transaction" --> DB[(SQLite · WAL<br/>orders + outbox)]
+  W[Worker loop] -- "1 · claim: BEGIN IMMEDIATE<br/>lease_until + lease_token" --> DB
+  W -- "2 · deliver" --> IN[(Simulated inbox<br/>PRIMARY KEY event_id)]
+  W -- "3 · ack / retry / dead<br/>fenced on lease_token" --> DB
+  R[recover_stale] -- "expired lease → retry or dead" --> DB
+  DB --> AUD[(audit log)] --> D[/dashboard · /stats/]
 ```
 
-The `demo` command advances a deterministic simulated clock for fault cases, so you can see both failure modes without waiting. It writes synthetic orders to the specified DB. For production, never use the demo command.
+1. **Transactional outbox.** `POST /orders` writes the order and its `OrderCreated` event in
+   one transaction, so an event exists if and only if the order does.
+2. **Leased claim.** A worker claims the oldest due event under `BEGIN IMMEDIATE`, setting
+   `status='processing'`, a lease deadline and a random **lease token**.
+3. **Idempotent inbox.** Delivery inserts into a table keyed by `event_id`;
+   `INSERT OR IGNORE` turns a redelivery into a no-op and reports it as a duplicate.
+4. **Fenced acknowledgement.** The ack (or failure) only applies if the row is still
+   `processing` *with the same token*. A worker that lost its lease cannot overwrite the
+   newer owner's state.
+5. **Recovery.** `recover_stale` returns expired `processing` events to `retry`, or to
+   `dead` once `max_attempts` (default 3) is used up.
 
-### Docker (optional, not required)
+More detail and the trade-offs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-```bash
-docker compose up --build
+**Stack:** Python 3.11–3.13, FastAPI, SQLite (WAL), pytest, ruff, Docker Compose, GitHub
+Actions.
+
+## Delivery guarantees
+
+| Property | Status |
+|---|---|
+| Event is recorded iff the order is | **Yes.** Same SQLite transaction (tested with an injected insert failure) |
+| Event is processed at least once (or dead-lettered) | **Yes.** Leases + recovery + bounded retries |
+| At most one *downstream effect* per event | **Yes, for the simulated inbox only**, because it deduplicates on `event_id` |
+| Exactly-once delivery to an arbitrary external service | **No, not claimed.** A real receiver must persist its own idempotency keys |
+| Multi-node / distributed coordination | **No.** One SQLite file; workers are threads or processes on one host |
+
+## Measured results
+
+All numbers come from commands in this repository; raw JSON is in
+[docs/benchmarks/](docs/benchmarks/).
+
+| Check | Result |
+|---|---|
+| `python -m pytest -q` | **21 passed** (Windows 11 / Python 3.13 locally; CI runs 3.11, 3.12, 3.13 on Ubuntu) |
+| `ruff check .` (incl. bandit security rules) | clean |
+| `bash scripts/compose_smoke.sh` | **PASS**: API healthy, idempotent repeat returned the same order, worker container delivered it, 1 order / 1 delivery |
+| `pip-audit` (project dependencies) | no known vulnerabilities |
+| `python scripts/bench.py --events 1000 --workers 1` | **185.6 events/s**, p50 5.1 ms per event (was 21.7 events/s, p50 41.0 ms before the connection-reuse fix). 1000/1000 delivered once |
+
+The benchmark is a **single-machine lab measurement**, not a capacity claim. Adding workers
+does not raise throughput, because SQLite allows one writer at a time. Under 4-thread
+contention one run sent an event through the retry path after a lock timeout, and it was
+still delivered once. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Engineering decisions and what I changed after review
+
+The MVP ([PR #1](https://github.com/Ahmad-Joker/outbox-reliability-lab/pull/1)) passed its
+16 tests. A review of the code then found and fixed three problems:
+
+1. **A worker that lost its lease could still overwrite state** (correctness). Worker A
+   claims, stalls past its lease; the event is recovered and claimed by B; A's late failure
+   then moved B's event back to `retry`, so a third worker could claim it concurrently.
+   Fixed with a per-claim fencing token and a forward-only schema migration
+   (`PRAGMA user_version`); covered by regression tests that failed before the fix.
+2. **Connections were never closed** (resource leak). `with sqlite3.connect(...)` only
+   commits; it does not close. On Windows this also kept the database file locked.
+3. **Opening a connection per operation dominated latency** (performance). Profiling showed
+   ~13 ms per connection versus ~1.5 ms per committed write on a reused one. Each worker
+   thread now reuses one connection: **8.5× throughput** for one worker, with
+   `synchronous=FULL` kept so durability does not change.
+
+Plus operational basics: `/health` performs a real storage read and returns `503` on
+failure; the worker logs one JSON object per line and survives transient lock errors;
+the container runs as non-root with a healthcheck; CI adds lint, a Python version
+matrix, a dependency audit, a Compose end-to-end job and a secret scan.
+
+## Project layout
+
+```
+src/outbox_lab/db.py        schema, WAL, migrations
+src/outbox_lab/service.py   outbox writes, leased claims, fenced acks, retry, recovery, audit
+src/outbox_lab/api.py       HTTP API, health check, read-only dashboard
+src/outbox_lab/cli.py       worker loop (JSON logs), fault injection, deterministic demo
+tests/                      21 tests: idempotency, rollback, retry, dead letter, crash, races, migration
+scripts/                    compose_smoke.sh, bench.py
+docs/                       architecture, fault-injection walkthrough, benchmarks, verification log
 ```
 
-This starts an API and a worker sharing a persistent SQLite volume. Docker execution is not verified unless explicitly recorded in `docs/VERIFICATION.md`.
+## Known limitations and what production would need
 
-## How to explain the design
+- **No authentication or tenancy.** The API must not be exposed publicly as-is. Compose
+  binds it to `127.0.0.1`.
+- **One SQLite file** stands in for both the producer database and the downstream service.
+  Production would put the outbox in the service's own database (e.g. PostgreSQL with
+  `FOR UPDATE SKIP LOCKED` for parallel claims) and publish to a broker (Kafka, SQS, …) or
+  call real receivers that enforce idempotency themselves.
+- **Retries do not classify errors.** Every failure is treated as transient. Production
+  would separate permanent errors, add jitter, and provide an operator re-drive for
+  dead-lettered events.
+- **Polling, not change-data-capture.** Fine at this scale; at higher volume CDC
+  (e.g. Debezium) avoids polling cost and latency.
+- **Metrics are a dashboard snapshot**, not Prometheus/OpenTelemetry.
 
-1. The **transactional outbox** avoids a lost-event gap between saving an order and creating its notification event.
-2. The **polling worker** claims a due event with an SQLite `BEGIN IMMEDIATE` transaction, giving it a time-limited lease.
-3. A **retry** has bounded exponential backoff. After `max_attempts` (default 3), the event becomes `dead` for operator review.
-4. The **idempotent inbox** records `event_id` as a unique key. Replaying an event cannot create a second simulated delivery.
-5. The **audit log** records queued, claimed, retry, recovered and delivered/dead transitions.
+## Evidence
 
-## Files
+[PROJECT_EVIDENCE.md](PROJECT_EVIDENCE.md) links each claim above to its test, commit, CI
+run or benchmark file. The original build log is in
+[docs/VERIFICATION.md](docs/VERIFICATION.md) and the
+[explanatory PDF](docs/Outbox_Reliability_Lab_Explanation_2026-11-01.pdf).
 
-- `src/outbox_lab/db.py` — schema, WAL, SQLite connection setup.
-- `src/outbox_lab/service.py` — atomic writes, leases, worker processing, retry, recovery, audit and stats.
-- `src/outbox_lab/api.py` — validated HTTP endpoints and read-only HTML dashboard.
-- `src/outbox_lab/cli.py` — local worker, demo, fault injection and inspection.
-- `tests/` — rollback, idempotency, concurrent claims, retries, crash recovery, dead-letter and HTTP smoke tests.
-- `MASTER_PROMPT.md` — pre-code implementation contract.
-- `docs/RESEARCH.md` — dated employer evidence, competing solutions and ranking.
-- `docs/VERIFICATION.md` — actual local verification, limitations and GitHub status.
-
-## Security and limitations
-
-Local educational MVP. No authentication, tenant separation, external broker, payment processing, external side effects, real network failure simulation or production deployment. No true multi-node/distributed guarantee. SQLite supports this demo, not a replacement for Kafka, Temporal or a production transactional outbox service. `--failure after` simulates a crash by deliberately leaving a processing lease unacknowledged; it does not kill the OS process. The UI is a read-only snapshot, not live telemetry. No real customer data is used.
-
-## Hiring relevance
-
-Official job descriptions reviewed 2026-11-01: [Monzo intern](https://job-boards.greenhouse.io/monzo/jobs/8156261), [Amazon ML SDE intern](https://www.amazon.jobs/en/jobs/10588762/2027-software-dev-engineer-intern-machine-learning-uk), [Cloudflare intern](https://job-boards.greenhouse.io/cloudflare/jobs/8245211), [Graphcore platform intern](https://job-boards.greenhouse.io/graphcore/jobs/8894965002), [Aleph Cairo automation](https://jobs.lever.co/aleph/f6da715d-f67e-4c25-bab1-b2e5d14709d0). This project proves Python, SQL, transactions, idempotency, API design, concurrency tests, CI and debugging; it does **not** prove Go, Kafka, Kubernetes, cloud deployment or ML training.
-
-**Truthful CV bullet (once local verification passes):** "Built a Python/FastAPI and SQLite transactional-outbox lab with idempotent event consumption, leased worker recovery, bounded retries, failure injection, automated tests and an audit dashboard; verified crash-after-delivery recovery without duplicate simulated side effects."
