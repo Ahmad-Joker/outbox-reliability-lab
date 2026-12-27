@@ -1,0 +1,20 @@
+{
+  "events": 1000,
+  "workers": 4,
+  "process_one_calls_with_work": 1000,
+  "outcomes": {
+    "delivered": 1000
+  },
+  "downstream_effects": 1000,
+  "all_events_delivered_once": true,
+  "lock_timeouts_retried": 0,
+  "enqueue_orders_per_s": 485.2,
+  "drain_events_per_s": 178.0,
+  "process_one_ms": {
+    "p50": 5.15,
+    "p95": 7.84,
+    "p99": 89.86
+  },
+  "python": "3.13.0",
+  "platform": "Windows-11"
+}
