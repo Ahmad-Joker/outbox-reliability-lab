@@ -4,10 +4,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import time
 import uuid
+from datetime import UTC, datetime
 
 from .service import IdempotencyConflict, InputError, OutboxService
+
+
+def log(record: dict) -> None:
+    """One JSON object per line on stdout, so `docker compose logs worker` is machine-parseable."""
+    record = {"ts": datetime.now(UTC).isoformat(timespec="milliseconds"), "level": "info", **record}
+    print(json.dumps(record, sort_keys=True), flush=True)
 
 
 def main() -> None:
@@ -38,15 +46,22 @@ def main() -> None:
         elif args.cmd == "loop":
             if args.interval <= 0:
                 parser.error("--interval must be positive")
-            print("Worker loop running; Ctrl-C to stop", flush=True)
+            log({"msg": "worker_started", "db": args.db, "interval_s": args.interval})
             try:
                 while True:
-                    svc.recover_stale()
-                    event = svc.process_one()
-                    if event:
-                        print(json.dumps(event), flush=True)
+                    try:
+                        recovered = svc.recover_stale()
+                        if recovered:
+                            log({"msg": "leases_recovered", "count": recovered})
+                        event = svc.process_one()
+                        if event:
+                            log({"msg": "event_processed", **event})
+                    except sqlite3.OperationalError as exc:
+                        # e.g. database locked: log and keep polling instead of crashing the worker
+                        log({"msg": "worker_error", "level": "error", "error": f"{type(exc).__name__}: {exc}"})
                     time.sleep(args.interval)
             except KeyboardInterrupt:
+                log({"msg": "worker_stopped"})
                 return
         elif args.cmd == "recover":
             result = {"recovered": svc.recover_stale()}

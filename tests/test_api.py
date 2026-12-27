@@ -1,4 +1,7 @@
+import sqlite3
+
 from fastapi.testclient import TestClient
+
 from outbox_lab.api import create_app
 from outbox_lab.service import OutboxService
 
@@ -22,3 +25,17 @@ def test_http_primary_flow(tmp_path):
     assert "Outbox Reliability Lab" in client.get("/dashboard").text
     assert len(client.get("/events").json()) == 1
     assert len(client.get(f"/events/{first.json()['event_id']}/audit").json()) >= 2
+
+
+def test_health_reports_storage_failure(tmp_path, monkeypatch):
+    app = create_app(tmp_path / "health.sqlite")
+    client = TestClient(app)
+    assert client.get("/health").json() == {"status": "ok", "storage": "sqlite", "events": 0}
+
+    def broken_stats():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(app.state.service, "stats", broken_stats)
+    response = client.get("/health")
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable", "storage": "sqlite", "error": "OperationalError"}

@@ -1,11 +1,18 @@
+# Local lab only: one shared SQLite volume, no authentication, no external services.
 services:
   api:
     build: .
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     volumes: ["outbox-data:/data"]
   worker:
     build: .
     command: ["outbox-lab", "loop", "--interval", "1"]
     volumes: ["outbox-data:/data"]
+    healthcheck:
+      disable: true  # the HTTP probe in the image applies to the API container only
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
 volumes:
   outbox-data:
